@@ -305,6 +305,103 @@ full graph in memory, so use limits appropriate to the machine. Never map a targ
 entity; `--target-column` and the Phase 2 split metadata provide an explicit
 guard.
 
+## Temporal intelligence and anomaly detection (Phase 6)
+
+The `fraudgraph.temporal` package generates as-of-transaction behavior features
+and offers three independent unsupervised anomaly detectors: Isolation Forest,
+novelty-mode Local Outlier Factor (LOF), and a robust median/MAD statistical
+baseline. It does not train a supervised fraud model or produce fraud
+probabilities.
+
+Choose source columns explicitly. The engine supports prior transaction count
+and velocity, trailing-window transaction counts and amount sum/mean/standard
+deviation/maximum, amount deviation from prior account history, seconds since
+the previous event, frequency and spending changes, typical and unusual hours,
+merchant/device use frequencies and diversity, and consecutive merchant/device
+patterns. Windows are configurable in hours. The feature result is row aligned,
+does not mutate the source data, and includes metadata explaining unavailable
+features and prediction-time assumptions.
+
+For predictive use, pass the exact Phase 2 `DataSplit` JSON manifest. Temporal
+history is isolated by train, validation, and test partition; within each
+partition, only strictly earlier events are used and equal-time rows share the
+same pre-event history. Chronological manifests are checked for strictly
+increasing partition boundaries. Without a manifest, results are labeled
+exploratory and `append_temporal_features` refuses predictive use unless
+`allow_unsafe=True` is deliberately set. Features assume identifiers, values,
+and timestamps are available at the scoring decision time.
+
+Create a manifest from the same Phase 2 split configuration used for model
+preparation. Keep this manifest with the run so feature generation and model
+evaluation share the same row indices:
+
+```powershell
+python -c "import json; from pathlib import Path; from fraudgraph.ingestion import load_csv; from fraudgraph.preprocessing import SplitConfig; from fraudgraph.preprocessing.splitting import split_dataset; d=load_csv('transactions.csv'); s=split_dataset(d, 'label', SplitConfig(strategy='chronological', timestamp_column='created_at')); Path('phase2-split.json').write_text(json.dumps(s.to_dict(), indent=2), encoding='utf-8')"
+```
+
+Anomaly model fitting requires the Phase 2 split and explicit numeric feature
+columns. Imputation medians, constant-column filtering, robust evidence
+baselines, Isolation Forest, and LOF are fit on training rows only. The target
+column in the split is rejected as a feature. Score validation or test rows with
+the same fitted detector; LOF uses `novelty=True` for unseen rows. Missing and
+non-finite values use training medians. Features constant in training are
+ignored, while an all-constant feature set is rejected. Statistical detection
+uses the maximum absolute robust z-score against the training median/MAD and
+flags scores at 3.5 or greater. Isolation Forest and LOF use their learned
+decision labels and expose the negated `score_samples` value as a ranking score.
+Scores are algorithm-specific and uncalibrated. Evidence describes historical
+or robust feature deviations; these are investigation signals, not proof of
+fraud. Account identifiers are hashed in reports by default;
+`--no-mask-identifiers` explicitly opts into raw identifiers.
+
+For independent inference rows, keep the fitted `FittedAnomalyDetector` and
+call `score_anomaly_detector(detector, inference_dataset, partition="inference")`.
+This path applies the stored training medians, constant-feature filter, robust
+baselines, and estimator without requiring or inspecting inference labels.
+
+Generate causal features, using a split manifest from `prepare_dataset`:
+
+```powershell
+python main.py temporal-features .\transactions.csv --timestamp-column created_at --account-column account_id --amount-column amount --merchant-column merchant_id --device-column device_id --window-hours 1 24 168 --split-manifest .\phase2-split.json --output .\artifacts\temporal-features.json
+```
+
+Fit and score a detector using numeric columns from the CSV. The untouched test
+partition is scored only after fitting on training rows; it is not used for
+feature selection or detector fitting:
+
+```powershell
+python main.py detect-anomalies .\transactions.csv --split-manifest .\phase2-split.json --features amount prior_count --algorithm isolation_forest --partition test --contamination 0.02 --random-state 42 --output .\artifacts\anomalies.json
+python main.py detect-anomalies .\transactions.csv --split-manifest .\phase2-split.json --features amount prior_count --algorithm lof --partition validation
+python main.py detect-anomalies .\transactions.csv --split-manifest .\phase2-split.json --features amount prior_count --algorithm statistical --partition test
+```
+
+Run end-to-end temporal feature extraction and detector fitting. If `--features`
+is omitted, all generated temporal features are considered, then constant
+features are filtered using training rows only:
+
+```powershell
+python main.py temporal-analyze .\transactions.csv --timestamp-column created_at --account-column account_id --amount-column amount --merchant-column merchant_id --device-column device_id --split-manifest .\phase2-split.json --algorithm isolation_forest --partition test --output .\artifacts\temporal-analysis.json
+```
+
+Reports contain anomaly counts and proportions, score ranges, top rows with
+evidence, masked entity references, detector settings, training/scoring
+partition names, and limitations. A named split is required for detector
+fitting. Temporal history isolation is conservative: validation/test history
+does not inherit earlier partition rows, so interpret features according to
+that evaluation policy. Exploratory batch analysis without partition metadata
+is not safe to feed into model training. Runtime scales approximately with row
+count times configured window count, plus detector cost; keep CSV size limits
+and the number of windows appropriate for a laptop.
+
+The row-indexed `TemporalFeatureResult.records` can also be passed to
+`append_engineered_features` with Phase 2 transaction records or Phase 5 graph
+records. `append_temporal_features` adds the temporal output to an immutable
+`TabularDataset` and enforces partition-safety metadata. Pass that augmented
+dataset into Phase 2 preprocessing to make temporal fields available to Phase 3;
+this remains opt-in and does not change AutoML defaults. Use the exact same
+split strategy, fractions, seed, and timestamp column when constructing the
+feature result and preparing model inputs.
+
 ## Explainability and diagnostics (Phase 4)
 
 The `fraudgraph.explainability` package consumes the saved Phase 3 `ModelBundle`.
@@ -405,6 +502,14 @@ FraudGraph-AI/
 │       ├── features.py
 │       ├── historical.py
 │       └── schemas.py
+│   └── temporal/
+│       ├── __init__.py
+│       ├── anomaly.py
+│       ├── config.py
+│       ├── errors.py
+│       ├── features.py
+│       ├── integration.py
+│       └── schemas.py
 ├── tests/
 │   ├── test_health.py
 │   ├── features/
@@ -419,6 +524,8 @@ FraudGraph-AI/
 │       └── test_explainability.py
 │   └── graph/
 │       └── test_graph.py
+│   └── temporal/
+│       └── test_temporal.py
 ├── .env.example
 ├── .gitignore
 ├── main.py

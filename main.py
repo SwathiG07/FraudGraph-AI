@@ -34,6 +34,16 @@ from fraudgraph.ingestion import (
 )
 from fraudgraph.preprocessing import PreprocessingConfig, SplitConfig, prepare_dataset
 from fraudgraph.preprocessing.schemas import DataSplit
+from fraudgraph.temporal import (
+    AnomalyConfig,
+    AnomalyError,
+    TemporalError,
+    TemporalFeatureConfig,
+    append_temporal_features,
+    engineer_temporal_features,
+    fit_anomaly_detector,
+    score_anomaly_detector,
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -128,7 +138,78 @@ def _build_parser() -> argparse.ArgumentParser:
     graph_features_parser.add_argument(
         "--split-manifest", help="JSON DataSplit from the existing Phase 2 workflow"
     )
+    temporal_parser = commands.add_parser(
+        "temporal-features", help="generate causal transaction-history features"
+    )
+    _add_temporal_args(temporal_parser)
+    temporal_parser.add_argument("--split-manifest", help="Phase 2 DataSplit JSON")
+    temporal_parser.add_argument("--output", help="write JSON output to this path")
+    detect_parser = commands.add_parser(
+        "detect-anomalies", help="fit an unsupervised anomaly detector on training rows"
+    )
+    _add_anomaly_args(detect_parser, split_required=True)
+    analyze_parser = commands.add_parser(
+        "temporal-analyze", help="generate temporal features and score anomalies"
+    )
+    _add_temporal_args(analyze_parser)
+    _add_anomaly_args(
+        analyze_parser,
+        add_path=False,
+        split_required=True,
+        features_required=False,
+        add_output=False,
+    )
+    analyze_parser.add_argument("--output", help="write JSON output to this path")
     return parser
+
+
+def _add_temporal_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("path", help="path to a local CSV dataset")
+    parser.add_argument("--timestamp-column", required=True)
+    parser.add_argument("--account-column")
+    parser.add_argument("--amount-column")
+    parser.add_argument("--merchant-column")
+    parser.add_argument("--device-column")
+    parser.add_argument("--window-hours", nargs="+", type=float, default=(1.0, 24.0, 168.0))
+    parser.add_argument("--minimum-history", type=int, default=3)
+    parser.add_argument("--max-file-size-mb", type=_positive_megabytes, default=25.0)
+    parser.add_argument("--max-rows", type=int, default=250_000)
+    parser.add_argument("--max-columns", type=int, default=5_000)
+
+
+def _add_anomaly_args(
+    parser: argparse.ArgumentParser,
+    add_path: bool = True,
+    split_required: bool = False,
+    features_required: bool = True,
+    add_output: bool = True,
+) -> None:
+    if add_path:
+        parser.add_argument("path", help="path to a local CSV dataset")
+    parser.add_argument("--split-manifest", required=split_required, help="Phase 2 DataSplit JSON")
+    parser.add_argument(
+        "--features", nargs="+", required=features_required, help="numeric input columns"
+    )
+    parser.add_argument(
+        "--algorithm",
+        choices=("isolation_forest", "lof", "statistical"),
+        default="isolation_forest",
+    )
+    parser.add_argument("--partition", choices=("training", "validation", "test"), default="test")
+    parser.add_argument("--contamination", type=float, default=0.05)
+    parser.add_argument("--random-state", type=int, default=42)
+    parser.add_argument("--n-estimators", type=int, default=100)
+    parser.add_argument("--n-neighbors", type=int, default=20)
+    parser.add_argument("--top-n", type=int, default=20)
+    parser.add_argument("--identifier-column")
+    parser.add_argument("--no-mask-identifiers", action="store_true")
+    parser.add_argument("--hash-salt", default="")
+    if add_output:
+        parser.add_argument("--output", help="write JSON output to this path")
+    if add_path:
+        parser.add_argument("--max-file-size-mb", type=_positive_megabytes, default=25.0)
+        parser.add_argument("--max-rows", type=int, default=250_000)
+        parser.add_argument("--max-columns", type=int, default=5_000)
 
 
 def _add_model_data_args(parser: argparse.ArgumentParser) -> None:
@@ -195,6 +276,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         logging.getLogger(__name__).info("Starting health check")
         print(json.dumps(get_health(), sort_keys=True))
         return 0
+
+    if args.command in {"temporal-features", "detect-anomalies", "temporal-analyze"}:
+        try:
+            report = _run_temporal_command(args)
+            serialized = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
+            if args.output:
+                output = Path(args.output)
+                protected = {Path(args.path).resolve()}
+                if args.split_manifest:
+                    protected.add(Path(args.split_manifest).resolve())
+                if output.resolve() in protected:
+                    print(
+                        "Error: Output path must not overwrite a source dataset or split manifest."
+                    )
+                    return 2
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text(serialized, encoding="utf-8")
+            else:
+                print(serialized)
+            return 0
+        except (
+            DatasetIngestionError,
+            TemporalError,
+            AnomalyError,
+            GraphError,
+            OSError,
+            ValueError,
+            json.JSONDecodeError,
+        ) as exc:
+            if isinstance(exc, DatasetIngestionError):
+                print(f"Error [{exc.code}]: {exc.message}")
+            else:
+                print(f"Error: {exc}")
+            return 2
 
     if args.command in {"graph-build", "graph-analyze", "graph-features"}:
         try:
@@ -368,6 +483,70 @@ def _run_graph_command(args: argparse.Namespace) -> dict[str, object]:
     if args.command == "graph-analyze":
         return result.report.to_dict()
     return result.to_dict()
+
+
+def _run_temporal_command(args: argparse.Namespace) -> dict[str, object]:
+    limits = CSVIngestionConfig(
+        max_file_size_bytes=int(args.max_file_size_mb * 1024 * 1024),
+        max_rows=args.max_rows,
+        max_columns=args.max_columns,
+    )
+    dataset = load_csv(args.path, limits)
+    if args.command == "temporal-features":
+        split = _load_split_manifest(args.split_manifest) if args.split_manifest else None
+        result = engineer_temporal_features(dataset, _temporal_config(args), split=split)
+        return result.to_dict()
+
+    split = _load_split_manifest(args.split_manifest)
+    temporal_result = None
+    model_data = dataset
+    feature_columns = tuple(args.features or ())
+    if args.command == "temporal-analyze":
+        temporal_result = engineer_temporal_features(dataset, _temporal_config(args), split=split)
+        model_data = append_temporal_features(dataset, temporal_result)
+        if not feature_columns:
+            feature_columns = temporal_result.metadata.generated_columns
+    detector = fit_anomaly_detector(
+        model_data,
+        split,
+        feature_columns,
+        algorithm=args.algorithm,
+        config=AnomalyConfig(
+            contamination=args.contamination,
+            random_state=args.random_state,
+            n_estimators=args.n_estimators,
+            n_neighbors=args.n_neighbors,
+            top_n=args.top_n,
+        ),
+    )
+    report = score_anomaly_detector(
+        detector,
+        model_data,
+        split,
+        partition=args.partition,
+        temporal_features=temporal_result,
+        account_column=args.identifier_column or getattr(args, "account_column", None),
+        mask_identifiers=not args.no_mask_identifiers,
+        hash_salt=args.hash_salt,
+    )
+    if temporal_result is None:
+        return report.to_dict()
+    return {
+        "temporal_feature_metadata": temporal_result.to_dict()["metadata"],
+        "anomaly_report": report.to_dict(),
+    }
+
+
+def _temporal_config(args: argparse.Namespace) -> TemporalFeatureConfig:
+    return TemporalFeatureConfig(
+        timestamp_column=args.timestamp_column,
+        account_column=args.account_column,
+        amount_column=args.amount_column,
+        merchant_column=args.merchant_column,
+        device_column=args.device_column,
+        rolling_windows_hours=tuple(args.window_hours),
+        minimum_history=args.minimum_history,
+    )
 
 
 def _load_split_manifest(path: str) -> DataSplit:
