@@ -315,3 +315,8 @@ def _parse_timestamp(value: str | None) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def parse_transaction_timestamp(value: str | None) -> datetime | None:
+    """Parse a transaction timestamp using the existing feature-engineering rules."""
+    return _parse_timestamp(value)

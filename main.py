@@ -5,6 +5,7 @@ import json
 import logging
 import math
 from collections.abc import Sequence
+from pathlib import Path
 
 from fraudgraph.automl import AutoMLConfig, OptunaConfig, ThresholdConfig, train_and_compare
 from fraudgraph.automl.artifacts import load_model_bundle, save_automl_result
@@ -17,6 +18,12 @@ from fraudgraph.explainability import (
     explain_local,
 )
 from fraudgraph.explainability.errors import ExplainabilityError
+from fraudgraph.graph import (
+    GraphConfig,
+    GraphError,
+    build_historical_graph_features,
+    build_transaction_graph,
+)
 from fraudgraph.health import get_health
 from fraudgraph.ingestion import (
     CSVIngestionConfig,
@@ -26,6 +33,7 @@ from fraudgraph.ingestion import (
     render_quality_report,
 )
 from fraudgraph.preprocessing import PreprocessingConfig, SplitConfig, prepare_dataset
+from fraudgraph.preprocessing.schemas import DataSplit
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -107,6 +115,19 @@ def _build_parser() -> argparse.ArgumentParser:
     diagnostic_parser.add_argument(
         "--partition", choices=("training", "validation", "test", "inference"), required=True
     )
+    graph_build_parser = commands.add_parser("graph-build", help="build a static transaction graph")
+    _add_graph_args(graph_build_parser)
+    graph_analyze_parser = commands.add_parser(
+        "graph-analyze", help="report transaction graph structure"
+    )
+    _add_graph_args(graph_analyze_parser)
+    graph_features_parser = commands.add_parser(
+        "graph-features", help="generate as-of-transaction graph features"
+    )
+    _add_graph_args(graph_features_parser, timestamp_required=True)
+    graph_features_parser.add_argument(
+        "--split-manifest", help="JSON DataSplit from the existing Phase 2 workflow"
+    )
     return parser
 
 
@@ -123,6 +144,37 @@ def _add_model_data_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-file-size-mb", type=_positive_megabytes, default=25.0)
     parser.add_argument("--max-rows", type=int, default=1_000_000)
     parser.add_argument("--max-columns", type=int, default=5_000)
+
+
+def _add_graph_args(parser: argparse.ArgumentParser, timestamp_required: bool = False) -> None:
+    parser.add_argument("path", help="path to a local CSV dataset")
+    parser.add_argument("--account-column")
+    parser.add_argument("--device-column")
+    parser.add_argument("--merchant-column")
+    parser.add_argument("--transaction-id-column")
+    parser.add_argument("--ip-column")
+    parser.add_argument(
+        "--target-column", help="target name used only to guard against target-derived graph inputs"
+    )
+    parser.add_argument("--timestamp-column", required=timestamp_required)
+    parser.add_argument("--max-file-size-mb", type=_positive_megabytes, default=25.0)
+    parser.add_argument("--max-rows", type=int, default=250_000)
+    parser.add_argument("--max-memory-mb", type=_positive_megabytes, default=1024.0)
+    parser.add_argument("--max-columns", type=int, default=5_000)
+    parser.add_argument("--max-nodes", type=int, default=500_000)
+    parser.add_argument("--max-edges", type=int, default=1_000_000)
+    parser.add_argument("--max-accounts-per-shared-entity-analysis", type=int, default=1_000)
+    parser.add_argument("--max-account-pairs-analyzed", type=int, default=100_000)
+    parser.add_argument("--suspicious-device-account-threshold", type=int, default=3)
+    parser.add_argument("--suspicious-merchant-account-threshold", type=int, default=5)
+    parser.add_argument("--suspicious-account-device-threshold", type=int, default=5)
+    parser.add_argument("--suspicious-cluster-accounts-threshold", type=int, default=3)
+    parser.add_argument("--suspicious-combo-min-devices", type=int, default=1)
+    parser.add_argument("--suspicious-combo-min-merchants", type=int, default=1)
+    parser.add_argument("--suspicious-cluster-density-threshold", type=float, default=0.5)
+    parser.add_argument("--no-mask-identifiers", action="store_true")
+    parser.add_argument("--hash-salt", default="")
+    parser.add_argument("--output", help="write JSON output to this path; default prints to stdout")
 
 
 def _positive_megabytes(value: str) -> float:
@@ -142,6 +194,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command is None:
         logging.getLogger(__name__).info("Starting health check")
         print(json.dumps(get_health(), sort_keys=True))
+        return 0
+
+    if args.command in {"graph-build", "graph-analyze", "graph-features"}:
+        try:
+            result = _run_graph_command(args)
+        except (
+            DatasetIngestionError,
+            GraphError,
+            OSError,
+            ValueError,
+            json.JSONDecodeError,
+        ) as exc:
+            if isinstance(exc, DatasetIngestionError):
+                print(f"Error [{exc.code}]: {exc.message}")
+            else:
+                print(f"Error: {exc}")
+            return 2
+        serialized = json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False)
+        if args.output:
+            output = Path(args.output)
+            protected_inputs = {Path(args.path).resolve()}
+            if args.command == "graph-features" and args.split_manifest:
+                protected_inputs.add(Path(args.split_manifest).resolve())
+            if output.resolve() in protected_inputs:
+                print(
+                    "Error: Graph output path must not overwrite an input dataset "
+                    "or split manifest."
+                )
+                return 2
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(serialized, encoding="utf-8")
+        else:
+            print(serialized)
         return 0
 
     try:
@@ -242,6 +327,64 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         print(render_quality_report(profile))
     return 0
+
+
+def _run_graph_command(args: argparse.Namespace) -> dict[str, object]:
+    limits = CSVIngestionConfig(
+        max_file_size_bytes=int(args.max_file_size_mb * 1024 * 1024),
+        max_rows=args.max_rows,
+        max_columns=args.max_columns,
+    )
+    dataset = load_csv(args.path, limits)
+    config = GraphConfig(
+        account_column=args.account_column,
+        device_column=args.device_column,
+        merchant_column=args.merchant_column,
+        transaction_id_column=args.transaction_id_column,
+        timestamp_column=args.timestamp_column,
+        ip_column=args.ip_column,
+        target_column=args.target_column,
+        max_rows=args.max_rows,
+        max_estimated_memory_bytes=int(args.max_memory_mb * 1024 * 1024),
+        max_nodes=args.max_nodes,
+        max_edges=args.max_edges,
+        max_accounts_per_shared_entity_analysis=args.max_accounts_per_shared_entity_analysis,
+        max_account_pairs_analyzed=args.max_account_pairs_analyzed,
+        suspicious_device_account_threshold=args.suspicious_device_account_threshold,
+        suspicious_merchant_account_threshold=args.suspicious_merchant_account_threshold,
+        suspicious_account_device_threshold=args.suspicious_account_device_threshold,
+        suspicious_cluster_accounts_threshold=args.suspicious_cluster_accounts_threshold,
+        suspicious_combo_min_devices=args.suspicious_combo_min_devices,
+        suspicious_combo_min_merchants=args.suspicious_combo_min_merchants,
+        suspicious_cluster_density_threshold=args.suspicious_cluster_density_threshold,
+        mask_identifiers=not args.no_mask_identifiers,
+        hash_salt=args.hash_salt,
+    )
+    if args.command == "graph-features":
+        split = _load_split_manifest(args.split_manifest) if args.split_manifest else None
+        result = build_historical_graph_features(dataset, config, split=split)
+        return result.to_dict()
+    result = build_transaction_graph(dataset, config)
+    if args.command == "graph-analyze":
+        return result.report.to_dict()
+    return result.to_dict()
+
+
+def _load_split_manifest(path: str) -> DataSplit:
+    try:
+        values = json.loads(Path(path).read_text(encoding="utf-8"))
+        return DataSplit(
+            train_indices=tuple(values["train_indices"]),
+            validation_indices=tuple(values["validation_indices"]),
+            test_indices=tuple(values["test_indices"]),
+            strategy=values["strategy"],
+            row_count=values["row_count"],
+            target_column=values["target_column"],
+            target_task=values["target_task"],
+            timestamp_column=values.get("timestamp_column"),
+        )
+    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise GraphError(f"Invalid Phase 2 DataSplit JSON manifest {path!r}.") from exc
 
 
 if __name__ == "__main__":

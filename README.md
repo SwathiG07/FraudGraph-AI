@@ -6,9 +6,10 @@ will not autonomously block transactions or declare a person guilty of fraud.
 
 ## Current status
 
-Phases 0–4 are complete. The project includes a lightweight Python foundation,
+Phases 0–5 are complete. The project includes a lightweight Python foundation,
 CSV ingestion and profiling, leakage-aware preprocessing, causal transaction
-features, and a validation-driven classification model comparison engine. An API
+features, a validation-driven classification model comparison engine, model
+explanations and diagnostics, and typed transaction relationship graphs. An API
 server, dashboard, and external services are not included. Later phases require
 explicit approval before work begins.
 
@@ -17,6 +18,7 @@ explicit approval before work begins.
 - Python 3.11 or newer
 - Git (recommended for version control)
 - scikit-learn, NumPy, and joblib (preprocessing pipelines, arrays, and fitted-artifact persistence)
+- NetworkX (typed transaction relationship graphs)
 - Optional Optuna extra for hyperparameter search (`pip install -e ".[tuning]"`)
 - Optional SHAP extra for model explanations (`pip install -e ".[explainability]"`)
 - No additional runtime dependencies for ingestion or transaction features
@@ -230,6 +232,79 @@ partitions can contain only one class on small or highly imbalanced datasets,
 so some ranking metrics may be undefined. Hyperparameter search is opt-in,
 limited to 1,000 trials, and uses no untouched-test observations.
 
+## Graph intelligence (Phase 5)
+
+The `fraudgraph.graph` package builds an undirected heterogeneous NetworkX graph
+from explicitly mapped CSV columns. Nodes are `account`, `device`, `merchant`,
+`transaction`, or optionally `ip`. Typed relationships include
+`ACCOUNT_USES_DEVICE`, `ACCOUNT_VISITS_MERCHANT`,
+`ACCOUNT_INITIATES_TRANSACTION`, `TRANSACTION_USES_DEVICE`,
+`TRANSACTION_OCCURS_AT_MERCHANT`, and IP relationships when mapped. A simple
+graph stores one edge per entity pair and increments typed relationship
+weights for distinct transaction observations. Duplicate transaction IDs reuse
+their transaction node and do not double-count the same typed relationship.
+Blank identifiers are omitted; they never become a shared entity.
+
+Build and analyze a static graph by mapping the columns that exist in your data:
+
+```powershell
+python main.py graph-build .\transactions.csv --account-column sender_id --device-column device_id --merchant-column merchant_id --transaction-id-column transaction_id --timestamp-column created_at --target-column is_fraud --output .\artifacts\graph.json
+python main.py graph-analyze .\transactions.csv --account-column sender_id --device-column device_id --merchant-column merchant_id
+```
+
+Identifiers in reports are masked by default. `--no-mask-identifiers` opts into
+raw identifiers in the report; `--hash-salt` changes deterministic identifier
+hashes. Hash masking is pseudonymization, not a guarantee of anonymity; use a
+private salt and protect generated reports. Graph JSON contains typed nodes, weighted relationships, row-to-
+transaction-node alignment, graph counts, components, high-degree entities,
+structural evidence, and warnings. Shared devices, many-device accounts,
+accounts sharing device and merchant combinations, and dense account
+projections are explainable investigation signals, not fraud findings or risk
+probabilities. Pair expansion is bounded by per-entity and total-pair limits.
+
+Static reports describe the supplied rows as a whole. Even when a timestamp is
+present, they are **exploratory** and are marked unsuitable as leakage-safe
+predictive features. For prediction, use the separate historical feature
+builder. It requires valid timestamps, computes each row from strictly earlier
+timestamp batches, and delays state updates until all equal-time rows are
+scored. Give it the Phase 2 `DataSplit` to isolate histories by training,
+validation, and test partition. Later partitions cannot influence earlier
+partition features, even if their timestamps happen to be earlier. Without a
+split, features are marked `predictive_safe=false` and cannot be appended for
+predictive use unless `allow_unsafe=True` is explicitly requested.
+
+```powershell
+python main.py graph-features .\transactions.csv --account-column sender_id --device-column device_id --merchant-column merchant_id --timestamp-column created_at --split-manifest .\phase2-split.json --output .\artifacts\graph-features.json
+```
+
+`phase2-split.json` is the serialized `DataSplit.to_dict()` from the exact
+Phase 2 split used for model development. Feature names are stable, including
+`graph_prior_account_transaction_count`,
+`graph_prior_account_distinct_device_count`,
+`graph_prior_device_distinct_account_count`,
+`graph_prior_account_shared_device_count`, and
+`graph_prior_related_account_count`. Missing IDs produce null values for
+features that require those IDs. Account transaction counts are prior transaction
+rows; distinct-entity counts use prior unique identifiers; shared-device,
+merchant, and IP counts count the current account's prior entities linked to at
+least one other account; related-account count is the union of those other
+accounts across configured entity types. `append_graph_features` returns a new
+`TabularDataset` in original row order; `append_engineered_features` can combine
+these records with existing Phase 2 transaction-feature records. Source rows
+are not modified, and graph features are not enabled in default Phase 3
+training.
+
+Graph construction is linear in rows and unique relationships, connected
+components are O(V+E), and account-pair signals can be quadratic in the number
+of accounts sharing one entity. Configurable row, estimated-memory, node, edge,
+per-entity and global pair limits bound work. The memory guard estimates graph
+structure at 2 KiB per node and 1 KiB per edge; Python allocator overhead,
+string lengths, and other process memory are additional, so treat it as a
+conservative planning limit rather than an exact RSS cap. NetworkX keeps the
+full graph in memory, so use limits appropriate to the machine. Never map a target/outcome column as an
+entity; `--target-column` and the Phase 2 split metadata provide an explicit
+guard.
+
 ## Explainability and diagnostics (Phase 4)
 
 The `fraudgraph.explainability` package consumes the saved Phase 3 `ModelBundle`.
@@ -322,6 +397,14 @@ FraudGraph-AI/
 │       ├── permutation.py
 │       ├── schemas.py
 │       └── shap_explanations.py
+│   └── graph/
+│       ├── analysis.py
+│       ├── builder.py
+│       ├── config.py
+│       ├── errors.py
+│       ├── features.py
+│       ├── historical.py
+│       └── schemas.py
 ├── tests/
 │   ├── test_health.py
 │   ├── features/
@@ -334,6 +417,8 @@ FraudGraph-AI/
 │       └── test_automl.py
 │   └── explainability/
 │       └── test_explainability.py
+│   └── graph/
+│       └── test_graph.py
 ├── .env.example
 ├── .gitignore
 ├── main.py
