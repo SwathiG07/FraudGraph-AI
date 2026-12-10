@@ -67,7 +67,14 @@ def adapt_phase_result(
 ) -> Evidence:
     """Convert one supported phase result to bounded evidence; unknown text is omitted."""
     try:
-        return _adapt_phase_result(result, dataset, investigation_id, limits, target_column)
+        return _adapt_phase_result(
+            result,
+            dataset,
+            investigation_id,
+            limits,
+            target_column,
+            dataset_association="caller_supplied_unverified",
+        )
     except EvidenceValidationError:
         raise
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError) as exc:
@@ -76,10 +83,43 @@ def adapt_phase_result(
         ) from exc
 
 
-def _adapt_phase_result(result, dataset, investigation_id, limits, target_column):
+def _adapt_collected_phase_result(
+    result, dataset, investigation_id, limits=None, target_column=None
+) -> Evidence:
+    """Adapt a result returned directly by a Phase API invoked by the collector."""
+    try:
+        return _adapt_phase_result(
+            result,
+            dataset,
+            investigation_id,
+            limits,
+            target_column,
+            dataset_association="direct_input",
+        )
+    except EvidenceValidationError:
+        raise
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise EvidenceValidationError(
+            f"Malformed collected {type(result).__name__} phase result."
+        ) from exc
+
+
+def _adapt_phase_result(
+    result, dataset, investigation_id, limits, target_column, *, dataset_association
+):
+    provenance_method = (
+        "deterministic" if dataset_association == "direct_input" else "supplied_result"
+    )
     if isinstance(result, DatasetProfile):
         return adapt_profile(
-            result, dataset, investigation_id, limits, target_column, method="supplied_result"
+            result,
+            dataset,
+            investigation_id,
+            limits,
+            target_column,
+            method=(
+                "deterministic" if dataset_association == "direct_input" else "supplied_result"
+            ),
         )
     if isinstance(result, DataSplit):
         _validate_split(result, dataset, target_column)
@@ -97,14 +137,14 @@ def _adapt_phase_result(result, dataset, investigation_id, limits, target_column
                 "test_rows": len(result.test_indices),
                 "target_task": result.target_task,
                 "chronological": result.strategy == "chronological",
-                "dataset_association": "caller_supplied_unverified",
+                "dataset_association": dataset_association,
             },
             caveats=(
                 "Partition membership and row indices are omitted.",
-                "Dataset association is caller-supplied; matching metadata does not "
-                "verify source content.",
+                _association_caveat(dataset_association),
             ),
-            method="supplied_result",
+            method=provenance_method,
+            dataset_association=dataset_association,
             limits=limits,
         )
     if isinstance(result, PreprocessedData):
@@ -136,14 +176,14 @@ def _adapt_phase_result(result, dataset, investigation_id, limits, target_column
                 "dropped_feature_count": len(metadata.dropped_features),
                 "transformed_feature_count": len(metadata.transformed_feature_names),
                 "class_weight_count": len(result.class_weights),
-                "dataset_association": "caller_supplied_unverified",
+                "dataset_association": dataset_association,
             },
             caveats=(
                 "Feature matrices, feature names, and partition row indices are omitted.",
-                "Dataset association is caller-supplied; matching metadata does not "
-                "verify source content.",
+                _association_caveat(dataset_association),
             ),
-            method="supplied_result",
+            method=provenance_method,
+            dataset_association=dataset_association,
             limits=limits,
         )
     if isinstance(result, AutoMLResult):
@@ -185,14 +225,14 @@ def _adapt_phase_result(result, dataset, investigation_id, limits, target_column
                 "test_metrics": numeric_metrics,
                 "candidate_count": len(result.candidate_runs),
                 "skipped_model_count": len(result.skipped_models),
-                "dataset_association": "caller_supplied_unverified",
+                "dataset_association": dataset_association,
             },
             caveats=(
-                "Model results do not expose a source dataset fingerprint.",
-                "Dataset association is supplied by the caller.",
+                _association_caveat(dataset_association),
                 "Predictions are decision-support signals and are not proof of fraud.",
             ),
-            method="supplied_result",
+            method=provenance_method,
+            dataset_association=dataset_association,
             limits=limits,
         )
     if isinstance(result, DiagnosticReport):
@@ -216,14 +256,14 @@ def _adapt_phase_result(result, dataset, investigation_id, limits, target_column
                 "confusion_matrix": confusion,
                 "false_positive_count": _count(len(result.false_positives), "false positive count"),
                 "false_negative_count": _count(len(result.false_negatives), "false negative count"),
-                "dataset_association": "caller_supplied_unverified",
+                "dataset_association": dataset_association,
             },
             caveats=(
                 "Individual error cases, feature values, curves, and free-text notes are omitted.",
-                "Partition and sample count were checked, but the result does not verify "
-                "source dataset content identity.",
+                _association_caveat(dataset_association),
             ),
-            method="supplied_result",
+            method=provenance_method,
+            dataset_association=dataset_association,
             limits=limits,
         )
     if isinstance(result, GlobalExplanation):
@@ -248,15 +288,15 @@ def _adapt_phase_result(result, dataset, investigation_id, limits, target_column
                 "partition": result.dataset_partition,
                 "sample_count": result.sample_count,
                 "top_feature_importance": [item.mean_absolute_contribution for item in top],
-                "dataset_association": "caller_supplied_unverified",
+                "dataset_association": dataset_association,
             },
             caveats=(
                 "Feature names and raw feature values are omitted.",
                 "Importance is not causal evidence.",
-                "Partition and sample count were checked, but the result does not verify "
-                "source dataset content identity.",
+                _association_caveat(dataset_association),
             ),
-            method="supplied_result",
+            method=provenance_method,
+            dataset_association=dataset_association,
             limits=limits,
         )
     if isinstance(result, PermutationImportanceResult):
@@ -285,18 +325,25 @@ def _adapt_phase_result(result, dataset, investigation_id, limits, target_column
                 "baseline_score": result.baseline_score,
                 "repeat_count": result.repeat_count,
                 "top_feature_score_drops": [item.mean_score_drop for item in top],
-                "dataset_association": "caller_supplied_unverified",
+                "dataset_association": dataset_association,
             },
             caveats=(
                 "Feature names and free-text notes are omitted; importance is model-specific.",
-                "Partition and sample metadata were checked, but the result does not verify "
-                "source dataset content identity.",
+                _association_caveat(dataset_association),
             ),
-            method="supplied_result",
+            method=provenance_method,
+            dataset_association=dataset_association,
             limits=limits,
         )
     if isinstance(result, GraphBuildResult):
-        return _adapt_phase_result(result.report, dataset, investigation_id, limits, target_column)
+        return _adapt_phase_result(
+            result.report,
+            dataset,
+            investigation_id,
+            limits,
+            target_column,
+            dataset_association=dataset_association,
+        )
     if isinstance(result, GraphReport):
         _same_dataset_name(result.source_name, dataset)
         _count(result.node_count, "graph node_count")
@@ -335,14 +382,18 @@ def _adapt_phase_result(result, dataset, investigation_id, limits, target_column
                     result.duplicate_transaction_records, "duplicate transaction count"
                 ),
                 "suspicious_pattern_count": len(result.suspicious_patterns),
-                "dataset_association": "caller_supplied_unverified",
+                "dataset_association": dataset_association,
             },
             caveats=(
                 "Entity identifiers, patterns, warnings, and interpretations are omitted.",
-                "Only the source filename was checked; matching filenames do not verify "
-                "dataset content identity.",
+                _association_caveat(
+                    dataset_association,
+                    "Only the source filename was checked; matching filenames do not verify "
+                    "dataset content identity.",
+                ),
             ),
-            method="supplied_result",
+            method=provenance_method,
+            dataset_association=dataset_association,
             limits=limits,
         )
     if isinstance(result, GraphFeatureResult):
@@ -381,14 +432,18 @@ def _adapt_phase_result(result, dataset, investigation_id, limits, target_column
                     metadata.partition_isolation, "partition_isolation"
                 ),
                 "predictive_safe": _boolean(metadata.predictive_safe, "predictive_safe"),
-                "dataset_association": "caller_supplied_unverified",
+                "dataset_association": dataset_association,
             },
             caveats=(
                 "Feature names, per-row records, assumptions, and warnings are omitted.",
-                "Source filename and row count were checked, but they do not verify "
-                "dataset content identity.",
+                _association_caveat(
+                    dataset_association,
+                    "Source filename and row count were checked; they do not verify "
+                    "dataset content identity.",
+                ),
             ),
-            method="supplied_result",
+            method=provenance_method,
+            dataset_association=dataset_association,
             limits=limits,
         )
     if isinstance(result, TemporalFeatureResult):
@@ -429,14 +484,18 @@ def _adapt_phase_result(result, dataset, investigation_id, limits, target_column
                     metadata.partition_isolation, "partition_isolation"
                 ),
                 "predictive_safe": _boolean(metadata.predictive_safe, "predictive_safe"),
-                "dataset_association": "caller_supplied_unverified",
+                "dataset_association": dataset_association,
             },
             caveats=(
                 "Feature names, per-row values, prediction-time text, and warnings are omitted.",
-                "Source filename and row count were checked, but they do not verify "
-                "dataset content identity.",
+                _association_caveat(
+                    dataset_association,
+                    "Source filename and row count were checked; they do not verify "
+                    "dataset content identity.",
+                ),
             ),
-            method="supplied_result",
+            method=provenance_method,
+            dataset_association=dataset_association,
             limits=limits,
         )
     if isinstance(result, AnomalyReport):
@@ -484,15 +543,15 @@ def _adapt_phase_result(result, dataset, investigation_id, limits, target_column
                 "score_median": median,
                 "score_maximum": maximum,
                 "feature_count": len(result.feature_columns),
-                "dataset_association": "caller_supplied_unverified",
+                "dataset_association": dataset_association,
             },
             caveats=(
                 "Per-row scores, entity IDs, configuration, and warnings are omitted.",
-                "Scored and training row counts and feature labels were checked; the result "
-                "does not verify source dataset content identity.",
+                _association_caveat(dataset_association),
                 "Anomaly scores identify unusual observations, not fraud.",
             ),
-            method="supplied_result",
+            method=provenance_method,
+            dataset_association=dataset_association,
             limits=limits,
         )
     raise EvidenceValidationError(
@@ -784,6 +843,14 @@ def _same_dataset_name(source_name: str, dataset: TabularDataset) -> None:
         raise EvidenceValidationError(
             "Phase result source name does not match the supplied dataset."
         )
+
+
+def _association_caveat(dataset_association: str, unverified_note: str | None = None) -> str:
+    if dataset_association == "direct_input":
+        return "The Phase API was invoked directly by the collector with this in-memory dataset."
+    return unverified_note or (
+        "This result was caller-supplied; matching metadata cannot verify source dataset content."
+    )
 
 
 def _metric_value(value, name, minimum=0, maximum=1):

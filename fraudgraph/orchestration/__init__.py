@@ -1,5 +1,11 @@
 """Safe deterministic evidence orchestration; CrewAI remains optional."""
 
+from fraudgraph.orchestration.analysis_plan import AnalysisPlan
+from fraudgraph.orchestration.collection import (
+    AnalysisStatus,
+    EvidenceCollectionResult,
+    collect_evidence,
+)
 from fraudgraph.orchestration.config import InvestigationConfig
 from fraudgraph.orchestration.errors import EvidenceValidationError, OrchestrationError
 from fraudgraph.orchestration.schemas import (
@@ -12,13 +18,17 @@ from fraudgraph.orchestration.schemas import (
 from fraudgraph.orchestration.workflow import run_offline_investigation
 
 __all__ = [
+    "AnalysisPlan",
+    "AnalysisStatus",
     "Evidence",
     "EvidenceProvenance",
     "EvidenceValidationError",
+    "EvidenceCollectionResult",
     "Finding",
     "InvestigationConfig",
     "InvestigationReport",
     "InvestigationRequest",
     "OrchestrationError",
     "run_offline_investigation",
+    "collect_evidence",
 ]

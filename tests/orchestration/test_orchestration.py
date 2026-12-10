@@ -153,7 +153,7 @@ def test_supported_phase_summaries_do_not_expose_graph_entities_or_anomaly_rows(
     graph_evidence = adapt_phase_result(graph, dataset, "case")
     assert dict(graph_evidence.summary)["node_count"] == 5
     assert dict(graph_evidence.summary)["dataset_association"] == "caller_supplied_unverified"
-    assert any("filenames do not verify" in item for item in graph_evidence.caveats)
+    assert any("matching filenames do not verify" in item for item in graph_evidence.caveats)
     assert graph_evidence.provenance.phase == "5"
 
     anomaly = AnomalyReport(
