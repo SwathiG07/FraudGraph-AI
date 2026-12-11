@@ -1,5 +1,8 @@
 """Settings for the offline orchestration foundation."""
 
+from __future__ import annotations
+
+import os
 from dataclasses import dataclass
 
 
@@ -29,3 +32,35 @@ class InvestigationConfig:
         ):
             if type(value) is not int or not minimum <= value <= maximum:
                 raise ValueError(f"{field} must be an integer in [{minimum}, {maximum}].")
+
+
+@dataclass(frozen=True)
+class AgenticConfig:
+    """Explicit optional CrewAI settings; provider credentials stay in provider env vars."""
+
+    enabled: bool = False
+    model: str | None = None
+    max_execution_time_seconds: int = 60
+    max_agent_iterations: int = 4
+
+    def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("enabled must be a boolean.")
+        if self.model is not None and (not isinstance(self.model, str) or len(self.model) > 160):
+            raise ValueError("model must be a string of at most 160 characters or None.")
+        if (
+            type(self.max_execution_time_seconds) is not int
+            or not 1 <= self.max_execution_time_seconds <= 600
+        ):
+            raise ValueError("max_execution_time_seconds must be an integer in [1, 600].")
+        if type(self.max_agent_iterations) is not int or not 1 <= self.max_agent_iterations <= 10:
+            raise ValueError("max_agent_iterations must be an integer in [1, 10].")
+
+    @classmethod
+    def from_environment(cls, *, enabled: bool = False) -> AgenticConfig:
+        """Read only the model identifier; never load dotenv or provider credentials."""
+        return cls(enabled=enabled, model=os.environ.get("FRAUDGRAPH_AGENT_MODEL") or None)
+
+    def resolve_model(self) -> str | None:
+        """Return an explicit model or the one configured in the process environment."""
+        return self.model or os.environ.get("FRAUDGRAPH_AGENT_MODEL") or None

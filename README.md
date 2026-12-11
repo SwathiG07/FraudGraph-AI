@@ -6,7 +6,8 @@ will not autonomously block transactions or declare a person guilty of fraud.
 
 ## Current status
 
-Phases 0–5 are complete. The project includes a lightweight Python foundation,
+Phases 0–6 are complete. Phase 7 Stage B2.2 is implemented and currently
+under review. The project includes a lightweight Python foundation,
 CSV ingestion and profiling, leakage-aware preprocessing, causal transaction
 features, a validation-driven classification model comparison engine, model
 explanations and diagnostics, and typed transaction relationship graphs. An API
@@ -21,6 +22,7 @@ explicit approval before work begins.
 - NetworkX (typed transaction relationship graphs)
 - Optional Optuna extra for hyperparameter search (`pip install -e ".[tuning]"`)
 - Optional SHAP extra for model explanations (`pip install -e ".[explainability]"`)
+- Optional CrewAI extra for explicit agentic evidence review (`pip install -e ".[agents]"`)
 - No additional runtime dependencies for ingestion or transaction features
 
 The development machine currently has Python 3.11, 3.12, and 3.14 available.
@@ -64,6 +66,69 @@ The `.env.example` file documents supported local configuration. `.env` is
 ignored by Git; set `FRAUDGRAPH_LOG_LEVEL` in the PowerShell environment to
 configure logging (`DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`). No dotenv
 loader is included.
+
+## Phase 7 agentic investigation (optional)
+
+The default workflow remains deterministic and offline. CrewAI is an optional
+extra and is imported only when the explicitly enabled agentic runner is called.
+Install the pinned optional version with:
+
+```powershell
+python -m pip install -e ".[agents]"
+```
+
+Set a provider/model identifier and the provider's credential in the process
+environment. The application does not load `.env`; `.env.example` contains only
+configuration guidance. For example, set `FRAUDGRAPH_AGENT_MODEL` to a valid
+`provider/model` identifier and configure the provider's required credential
+separately using the provider's secure credential mechanism.
+
+The agentic API first executes only the Phase 1–6 analyses explicitly selected
+in an `AnalysisPlan`, validates their deterministic evidence, and assembles the
+same deterministic findings and numeric report. Specialists can read only the
+sanitized evidence IDs allowed for their role. The lead receives only specialist
+observations that passed the closed-code validator and can only prioritize
+those exact observations. The LLM does not receive raw transactions or source
+rows and cannot add metrics, findings, evidence references, or free-form factual
+claims. Agent review data is returned separately from deterministic report
+findings. If dependencies, provider setup, execution, or validation fail, the
+complete agent review is discarded and the deterministic report is returned
+with a fallback status. Every report requires human review and never determines
+fraud or blocks a transaction.
+
+Example Python call (choose the actual target and mappings for the dataset):
+
+```python
+from fraudgraph.ingestion import load_csv
+from fraudgraph.orchestration import (
+    AnalysisPlan,
+    AgenticConfig,
+    InvestigationRequest,
+    run_agentic_investigation,
+)
+
+dataset = load_csv("transactions.csv")
+request = InvestigationRequest(
+    dataset,
+    target_column="label",
+    requested_mode="agentic",
+)
+result = run_agentic_investigation(
+    request,
+    AnalysisPlan(run_profile=True),
+    agentic_config=AgenticConfig.from_environment(enabled=True),
+)
+print(result.to_dict())
+```
+
+Setting `enabled=True` is required; without it, the API returns deterministic
+results without importing CrewAI. The model identifier can also be passed
+directly with `AgenticConfig(enabled=True, model="provider/model")`. CrewAI
+requires provider credentials only when an LLM call is attempted. Agent calls
+can incur provider costs and send the bounded sanitized evidence summaries to
+that provider. Sanitization is defense in depth and cannot guarantee detection
+of arbitrary sensitive text, so use only data and providers approved for this
+processing.
 
 ## Dataset intelligence
 

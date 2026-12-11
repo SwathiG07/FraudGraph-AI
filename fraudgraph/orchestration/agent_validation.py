@@ -99,6 +99,23 @@ def permitted_evidence_kinds(agent: str) -> frozenset[str]:
     return AGENT_EVIDENCE_KINDS[agent]
 
 
+def permitted_review_codes(agent: str) -> frozenset[str]:
+    """Return specialist codes whose deterministic evidence kinds fit the agent scope."""
+    if not isinstance(agent, str) or agent not in _SPECIALIST_NAMES:
+        raise EvidenceValidationError("Review codes are available to specialist reviewers only.")
+    return frozenset(
+        code
+        for code, predicate in _REVIEW_CODES.items()
+        if predicate.kinds <= AGENT_EVIDENCE_KINDS[agent]
+    )
+
+
+def review_evidence_kinds(agent: str) -> frozenset[str]:
+    """Return evidence categories that can support at least one code for a specialist."""
+    codes = permitted_review_codes(agent)
+    return frozenset(kind for code in codes for kind in _REVIEW_CODES[code].kinds)
+
+
 def validate_agent_output(
     agent: str,
     output: object,

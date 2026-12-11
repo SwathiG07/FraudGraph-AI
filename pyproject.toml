@@ -26,6 +26,9 @@ tuning = [
 explainability = [
     "shap>=0.45,<1.0",
 ]
+agents = [
+    "crewai==1.15.51",
+]
 
 [tool.setuptools.packages.find]
 include = ["fraudgraph*"]
