@@ -9,6 +9,7 @@ from fraudgraph.orchestration.collection import (
 )
 from fraudgraph.orchestration.config import AgenticConfig, InvestigationConfig
 from fraudgraph.orchestration.errors import EvidenceValidationError, OrchestrationError
+from fraudgraph.orchestration.flow_runner import run_flow_investigation
 from fraudgraph.orchestration.schemas import (
     Evidence,
     EvidenceProvenance,
@@ -34,5 +35,6 @@ __all__ = [
     "OrchestrationError",
     "run_offline_investigation",
     "run_agentic_investigation",
+    "run_flow_investigation",
     "collect_evidence",
 ]

@@ -79,6 +79,108 @@ def run_crewai_review(
     config: AgenticConfig,
 ) -> AgentReview:
     """Execute eligible specialists then the lead, validating every output immediately."""
+    _validate_review_request(evidence, model=model, config=config)
+    observations: list[ValidatedObservation] = []
+    for agent in _SPECIALIST_ORDER:
+        observations.extend(
+            run_specialist_review(
+                agent,
+                evidence,
+                model=model,
+                config=config,
+            )
+        )
+
+    validated = tuple(observations)
+    if not validated:
+        return AgentReview((), ())
+    selections = run_lead_review(
+        validated,
+        evidence,
+        model=model,
+        config=config,
+    )
+    return AgentReview(validated, selections)
+
+
+def eligible_specialists(evidence: tuple[Evidence, ...]) -> tuple[str, ...]:
+    """Return reviewers with at least one evidence kind in their fixed B2.1 scope."""
+    if not isinstance(evidence, tuple) or any(not isinstance(item, Evidence) for item in evidence):
+        raise EvidenceValidationError("CrewAI review evidence must be a tuple of Evidence items.")
+    scopes = evidence_scopes(evidence)
+    return tuple(
+        agent
+        for agent in _SPECIALIST_ORDER
+        if any(
+            item.evidence_id in scopes[agent] and item.kind in review_evidence_kinds(agent)
+            for item in evidence
+        )
+    )
+
+
+def run_specialist_review(
+    agent: str,
+    evidence: tuple[Evidence, ...],
+    *,
+    model: str,
+    config: AgenticConfig,
+) -> tuple[ValidatedObservation, ...]:
+    """Run one eligible specialist and immediately validate its closed-code output.
+
+    The helper accepts the full sanitized evidence collection and derives the
+    specialist's exact B2.1 category and ID scope itself.
+    """
+    _validate_review_request(evidence, model=model, config=config)
+    if not isinstance(agent, str) or agent not in _SPECIALIST_ORDER:
+        raise EvidenceValidationError("Unknown evidence reviewer.")
+
+    scopes = evidence_scopes(evidence)
+    scoped_evidence = tuple(item for item in evidence if item.evidence_id in scopes[agent])
+    if not any(item.kind in review_evidence_kinds(agent) for item in scoped_evidence):
+        return ()
+
+    components = _load_optional_components()
+    payload = _run_specialist(
+        agent,
+        scoped_evidence,
+        model=model,
+        config=config,
+        components=components,
+    )
+    return validate_agent_output(agent, payload, evidence)
+
+
+def run_lead_review(
+    specialist_observations: tuple[ValidatedObservation, ...],
+    evidence: tuple[Evidence, ...],
+    *,
+    model: str,
+    config: AgenticConfig,
+) -> tuple[ValidatedLeadSelection, ...]:
+    """Run the lead only on B2.1-validated specialist observations.
+
+    Observations are revalidated against the supplied deterministic evidence
+    before any lead task is created. Lead selections are validated against those
+    same observations before they are returned.
+    """
+    _validate_review_request(evidence, model=model, config=config)
+    validated = _validate_specialist_observations(specialist_observations, evidence)
+    if not validated:
+        return ()
+
+    components = _load_optional_components()
+    payload = _run_lead(
+        validated,
+        model=model,
+        config=config,
+        components=components,
+    )
+    return validate_lead_output(payload, validated)
+
+
+def _validate_review_request(
+    evidence: tuple[Evidence, ...], *, model: str, config: AgenticConfig
+) -> None:
     if not isinstance(evidence, tuple) or any(not isinstance(item, Evidence) for item in evidence):
         raise EvidenceValidationError("CrewAI review evidence must be a tuple of Evidence items.")
     if not isinstance(config, AgenticConfig) or not config.enabled:
@@ -86,39 +188,35 @@ def run_crewai_review(
     if not isinstance(model, str) or not model:
         raise OrchestrationError("CrewAI review requires a configured model.")
 
-    scopes = evidence_scopes(evidence)
-    eligible = {
-        agent: tuple(item for item in evidence if item.evidence_id in scopes[agent])
-        for agent in _SPECIALIST_ORDER
-    }
-    applicable = {
-        agent: items
-        for agent, items in eligible.items()
-        if any(item.kind in review_evidence_kinds(agent) for item in items)
-    }
-    if not applicable:
-        return AgentReview((), ())
 
-    components = _load_optional_components()
-    observations: list[ValidatedObservation] = []
-    for agent in _SPECIALIST_ORDER:
-        scoped_evidence = applicable.get(agent)
-        if not scoped_evidence:
-            continue
-        payload = _run_specialist(
-            agent,
-            scoped_evidence,
-            model=model,
-            config=config,
-            components=components,
+def _validate_specialist_observations(
+    specialist_observations: tuple[ValidatedObservation, ...],
+    evidence: tuple[Evidence, ...],
+) -> tuple[ValidatedObservation, ...]:
+    if not isinstance(specialist_observations, tuple) or any(
+        not isinstance(item, ValidatedObservation) for item in specialist_observations
+    ):
+        raise EvidenceValidationError(
+            "specialist_observations must be a tuple of validated observations."
         )
-        observations.extend(validate_agent_output(agent, payload, evidence))
 
-    validated = tuple(observations)
-    if not validated:
-        return AgentReview((), ())
-    selections = _run_lead(validated, model=model, config=config, components=components)
-    return AgentReview(validated, selections)
+    validated: list[ValidatedObservation] = []
+    for agent in _SPECIALIST_ORDER:
+        agent_observations = tuple(item for item in specialist_observations if item.agent == agent)
+        if agent_observations:
+            payload = {
+                "observations": [
+                    {"code": item.code, "evidence_ids": list(item.evidence_ids)}
+                    for item in agent_observations
+                ]
+            }
+            validated.extend(validate_agent_output(agent, payload, evidence))
+
+    if tuple(validated) != specialist_observations:
+        raise EvidenceValidationError(
+            "specialist observations must be valid and in the configured reviewer order."
+        )
+    return tuple(validated)
 
 
 def _load_optional_components() -> SimpleNamespace:
@@ -220,8 +318,7 @@ def _run_lead(observations, *, model, config, components):
         output_pydantic=components.LeadReviewPayload,
     )
     result = _make_crew((lead,), (task,), components).kickoff()
-    payload = _structured_task_payload(result)
-    return validate_lead_output(payload, tuple(observations))
+    return _structured_task_payload(result)
 
 
 def _make_crew(agents, tasks, components):

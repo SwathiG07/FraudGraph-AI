@@ -6,13 +6,14 @@ will not autonomously block transactions or declare a person guilty of fraud.
 
 ## Current status
 
-Phases 0–6 are complete. Phase 7 Stage B2.2 is implemented and currently
-under review. The project includes a lightweight Python foundation,
-CSV ingestion and profiling, leakage-aware preprocessing, causal transaction
-features, a validation-driven classification model comparison engine, model
-explanations and diagnostics, and typed transaction relationship graphs. An API
-server, dashboard, and external services are not included. Later phases require
-explicit approval before work begins.
+Phases 0–6 are complete. Phase 7 Stage B2.2 and Stage B3 Checkpoint 2 are
+approved. Stage B3 Checkpoint 3 is currently under review. The project includes
+a lightweight Python foundation, CSV ingestion and profiling, leakage-aware
+preprocessing, causal transaction features, a validation-driven classification
+model comparison engine, model explanations and diagnostics, and typed
+transaction relationship graphs. An API server, dashboard, and external
+services are not included. Later phases require explicit approval before work
+begins.
 
 ## Requirements
 
@@ -75,6 +76,8 @@ Install the pinned optional version with:
 
 ```powershell
 python -m pip install -e ".[agents]"
+$env:CREWAI_TRACING_ENABLED = "false"
+$env:PYTHONIOENCODING = "utf-8"
 ```
 
 Set a provider/model identifier and the provider's credential in the process
@@ -129,6 +132,24 @@ can incur provider costs and send the bounded sanitized evidence summaries to
 that provider. Sanitization is defense in depth and cannot guarantee detection
 of arbitrary sensitive text, so use only data and providers approved for this
 processing.
+
+The Flow runner is available as an explicit alternative that coordinates the
+same deterministic baseline, specialists, and lead review using CrewAI 1.15.51
+Flows. It returns the same `AgenticInvestigationResult` contract and applies the
+same atomic fallback. Use `run_flow_investigation()` with the same request,
+analysis plan, and agentic configuration. It does not change the default offline
+workflow or make provider calls unless agentic review is enabled and invoked.
+
+```python
+from fraudgraph.orchestration import run_flow_investigation
+
+flow_result = run_flow_investigation(
+    request,
+    AnalysisPlan(run_profile=True),
+    agentic_config=AgenticConfig.from_environment(enabled=True),
+)
+print(flow_result.to_dict())
+```
 
 ## Dataset intelligence
 
